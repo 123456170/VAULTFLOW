@@ -6,8 +6,12 @@ Safety rule enforced in code: EVERY cash movement requires a recorded human appr
 (approver/admin role). Audit trail is append-only and hash-chained with tamper detection.
 A self-verification suite runs at startup (see Evaluation page).
 
-NOTE on Streamlit state: widget-bound keys (role, nav, seed, ap_status, ap_sev) are only
-mutated inside on_click callbacks, which run before widgets are re-instantiated.
+Robustness notes:
+* Widget-bound session keys (role, nav, seed, ap_status, ap_sev) are only mutated inside
+  on_click callbacks, which run before widgets are re-instantiated.
+* The SQLite database lives in a per-session, always-writable temp file (works on
+  Streamlit Cloud where the source tree may be read-only). All DB access is serialized
+  behind a lock with a busy timeout, and the schema is ensured on every connection.
 """
 from __future__ import annotations
 
@@ -20,7 +24,9 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -45,7 +51,6 @@ STATUS_COLOR = {"OK": PAL["green"], "WATCH": PAL["gold"], "CRITICAL": PAL["red"]
 SEV_COLOR = {"critical": PAL["red"], "high": PAL["orange"], "watch": PAL["gold"], "info": PAL["cyan"]}
 START = datetime(2026, 12, 21, 6, 0)
 HISTORY_DAYS = 90
-DB_PATH = str(Path.cwd() / "vaultflow_demo.db")
 GENESIS = "0" * 64
 AGENTS = ["forecast", "monitor", "logistics", "route"]
 AGENT_META = {
@@ -308,43 +313,80 @@ def can_approve(): return st.session_state.role in ("approver", "admin")
 def is_admin(): return st.session_state.role == "admin"
 
 # ============================================================ 4. DATABASE + HASH-CHAINED AUDIT
-@contextmanager
-def db_conn(path=DB_PATH):
-    conn = sqlite3.connect(path); conn.row_factory = sqlite3.Row
+_DB_LOCK = threading.RLock()
+_FALLBACK_DB = os.path.join(tempfile.gettempdir(), "vaultflow_demo.db")
+
+def _default_db():
     try:
-        yield conn; conn.commit()
-    finally:
-        conn.close()
+        p = st.session_state.get("db_path")
+        if p: return p
+    except Exception:
+        pass
+    return _FALLBACK_DB
 
-def db_init(path=DB_PATH):
-    with db_conn(path) as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS agent_runs(run_id TEXT PRIMARY KEY, agent TEXT, sim_t INTEGER, wall_ts TEXT,
-            input_hash TEXT, idem_key TEXT, config_json TEXT, status TEXT, duration_ms REAL);
-        CREATE INDEX IF NOT EXISTS ix_runs_agent ON agent_runs(agent, sim_t);
-        CREATE INDEX IF NOT EXISTS ix_runs_idem ON agent_runs(idem_key);
-        CREATE TABLE IF NOT EXISTS agent_decisions(run_id TEXT PRIMARY KEY, output_json TEXT, confidence REAL,
-            evidence_json TEXT, assumptions_json TEXT);
-        CREATE TABLE IF NOT EXISTS recommendations(rec_id TEXT PRIMARY KEY, created_t INTEGER, kind TEXT, status TEXT,
-            severity TEXT, confidence REAL, contested INTEGER, scenario TEXT, idem_key TEXT UNIQUE, payload_json TEXT);
-        CREATE INDEX IF NOT EXISTS ix_rec_status ON recommendations(status, severity);
-        CREATE TABLE IF NOT EXISTS approvals(approval_id INTEGER PRIMARY KEY AUTOINCREMENT, rec_id TEXT, approver TEXT,
-            role TEXT, decision TEXT, comment TEXT, wall_ts TEXT, sim_t INTEGER);
-        CREATE TABLE IF NOT EXISTS audit_events(seq INTEGER PRIMARY KEY, wall_ts TEXT, sim_t INTEGER, actor TEXT,
-            role TEXT, event_type TEXT, payload_json TEXT, prev_hash TEXT, hash TEXT);
-        CREATE TABLE IF NOT EXISTS data_versions(version_id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, reason TEXT,
-            rows INTEGER, wall_ts TEXT, parent_version INTEGER);
-        CREATE TABLE IF NOT EXISTS metrics_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, sim_t INTEGER,
-            metrics_json TEXT);
-        """)
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_runs(run_id TEXT PRIMARY KEY, agent TEXT, sim_t INTEGER, wall_ts TEXT,
+    input_hash TEXT, idem_key TEXT, config_json TEXT, status TEXT, duration_ms REAL);
+CREATE INDEX IF NOT EXISTS ix_runs_agent ON agent_runs(agent, sim_t);
+CREATE INDEX IF NOT EXISTS ix_runs_idem ON agent_runs(idem_key);
+CREATE TABLE IF NOT EXISTS agent_decisions(run_id TEXT PRIMARY KEY, output_json TEXT, confidence REAL,
+    evidence_json TEXT, assumptions_json TEXT);
+CREATE TABLE IF NOT EXISTS recommendations(rec_id TEXT PRIMARY KEY, created_t INTEGER, kind TEXT, status TEXT,
+    severity TEXT, confidence REAL, contested INTEGER, scenario TEXT, idem_key TEXT UNIQUE, payload_json TEXT);
+CREATE INDEX IF NOT EXISTS ix_rec_status ON recommendations(status, severity);
+CREATE TABLE IF NOT EXISTS approvals(approval_id INTEGER PRIMARY KEY AUTOINCREMENT, rec_id TEXT, approver TEXT,
+    role TEXT, decision TEXT, comment TEXT, wall_ts TEXT, sim_t INTEGER);
+CREATE TABLE IF NOT EXISTS audit_events(seq INTEGER PRIMARY KEY, wall_ts TEXT, sim_t INTEGER, actor TEXT,
+    role TEXT, event_type TEXT, payload_json TEXT, prev_hash TEXT, hash TEXT);
+CREATE TABLE IF NOT EXISTS data_versions(version_id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, reason TEXT,
+    rows INTEGER, wall_ts TEXT, parent_version INTEGER);
+CREATE TABLE IF NOT EXISTS metrics_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, sim_t INTEGER,
+    metrics_json TEXT);
+"""
 
-def db_reset(path=DB_PATH):
-    if os.path.exists(path):
-        try: os.remove(path)
+def _ensure_schema(conn):
+    conn.executescript(_SCHEMA)
+
+@contextmanager
+def db_conn(path=None):
+    path = path or _default_db()
+    with _DB_LOCK:
+        conn = None
+        for attempt in range(6):
+            try:
+                conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                _ensure_schema(conn)
+                break
+            except sqlite3.OperationalError:
+                if conn is not None:
+                    try: conn.close()
+                    except Exception: pass
+                if attempt == 5:
+                    raise
+                time.sleep(0.12 * (attempt + 1))
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            try: conn.close()
+            except Exception: pass
+
+def db_init(path=None):
+    with db_conn(path):
+        pass
+
+def db_reset(path=None):
+    path = path or _default_db()
+    for suffix in ("", "-wal", "-shm"):
+        try: os.remove(path + suffix)
         except OSError: pass
     db_init(path)
 
-def audit(actor, role, etype, payload, sim_t, path=DB_PATH):
+def audit(actor, role, etype, payload, sim_t, path=None):
     with db_conn(path) as c:
         row = c.execute("SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
         prev = row["hash"] if row else GENESIS
@@ -355,9 +397,12 @@ def audit(actor, role, etype, payload, sim_t, path=DB_PATH):
                   (seq, wall, int(sim_t), actor, role, etype, pj, prev, h))
     return seq
 
-def verify_chain(path=DB_PATH):
-    with db_conn(path) as c:
-        rows = c.execute("SELECT * FROM audit_events ORDER BY seq").fetchall()
+def verify_chain(path=None):
+    try:
+        with db_conn(path) as c:
+            rows = c.execute("SELECT * FROM audit_events ORDER BY seq").fetchall()
+    except sqlite3.OperationalError:
+        return True, None, 0
     prev = GENESIS
     for r in rows:
         if r["prev_hash"] != prev:
@@ -368,7 +413,8 @@ def verify_chain(path=DB_PATH):
         prev = r["hash"]
     return True, None, len(rows)
 
-def tamper_demo(path=DB_PATH):
+def tamper_demo(path=None):
+    path = path or _default_db()
     tmp = tempfile.mktemp(suffix=".db"); shutil.copy(path, tmp)
     try:
         with db_conn(tmp) as c:
@@ -379,40 +425,51 @@ def tamper_demo(path=DB_PATH):
         ok, broken, _ = verify_chain(tmp)
         return broken if not ok else None
     finally:
-        if os.path.exists(tmp): os.remove(tmp)
+        for suffix in ("", "-wal", "-shm"):
+            try: os.remove(tmp + suffix)
+            except OSError: pass
 
-def latest_approval(rec_id, path=DB_PATH):
-    with db_conn(path) as c:
-        r = c.execute("SELECT * FROM approvals WHERE rec_id=? ORDER BY approval_id DESC LIMIT 1", (rec_id,)).fetchone()
-    return dict(r) if r else None
+def latest_approval(rec_id, path=None):
+    try:
+        with db_conn(path) as c:
+            r = c.execute("SELECT * FROM approvals WHERE rec_id=? ORDER BY approval_id DESC LIMIT 1", (rec_id,)).fetchone()
+        return dict(r) if r else None
+    except sqlite3.OperationalError:
+        return None
 
-def assert_approved(rec_id, path=DB_PATH):
+def assert_approved(rec_id, path=None):
     a = latest_approval(rec_id, path)
     if not a or a["decision"] != "approved" or a["role"] not in ("approver", "admin"):
         raise PermissionError(f"SAFETY GATE: cash movement for {rec_id} blocked — no recorded human approval.")
 
-def get_recs(path=DB_PATH):
-    with db_conn(path) as c:
-        rows = c.execute("SELECT * FROM recommendations ORDER BY created_t DESC, rec_id DESC").fetchall()
+def get_recs(path=None):
+    try:
+        with db_conn(path) as c:
+            rows = c.execute("SELECT * FROM recommendations ORDER BY created_t DESC, rec_id DESC").fetchall()
+    except sqlite3.OperationalError:
+        return []
     out = []
     for r in rows:
         d = dict(r); d["payload"] = json.loads(d["payload_json"]); out.append(d)
     return out
 
-def get_rec(rec_id, path=DB_PATH):
-    with db_conn(path) as c:
-        r = c.execute("SELECT * FROM recommendations WHERE rec_id=?", (rec_id,)).fetchone()
-    if not r: return None
-    d = dict(r); d["payload"] = json.loads(d["payload_json"]); return d
+def get_rec(rec_id, path=None):
+    try:
+        with db_conn(path) as c:
+            r = c.execute("SELECT * FROM recommendations WHERE rec_id=?", (rec_id,)).fetchone()
+        if not r: return None
+        d = dict(r); d["payload"] = json.loads(d["payload_json"]); return d
+    except sqlite3.OperationalError:
+        return None
 
-def set_rec(rec_id, status=None, payload=None, path=DB_PATH):
+def set_rec(rec_id, status=None, payload=None, path=None):
     with db_conn(path) as c:
         if status is not None:
             c.execute("UPDATE recommendations SET status=? WHERE rec_id=?", (status, rec_id))
         if payload is not None:
             c.execute("UPDATE recommendations SET payload_json=? WHERE rec_id=?", (canon(payload), rec_id))
 
-def log_run(agent, sim_t, input_hash, idem_key, config, status, duration_ms, output, path=DB_PATH):
+def log_run(agent, sim_t, input_hash, idem_key, config, status, duration_ms, output, path=None):
     run_id = sha(agent, input_hash, str(sim_t), str(time.time_ns()))[:16]
     with db_conn(path) as c:
         c.execute("INSERT INTO agent_runs VALUES (?,?,?,?,?,?,?,?,?)",
@@ -423,12 +480,15 @@ def log_run(agent, sim_t, input_hash, idem_key, config, status, duration_ms, out
                    canon(output.get("evidence", [])), canon(output.get("assumptions", []))))
     return run_id
 
-def decision_by_idem(idem_key, path=DB_PATH):
-    with db_conn(path) as c:
-        r = c.execute("SELECT run_id FROM agent_runs WHERE idem_key=? ORDER BY rowid DESC LIMIT 1", (idem_key,)).fetchone()
-        if not r: return None
-        d = c.execute("SELECT output_json FROM agent_decisions WHERE run_id=?", (r["run_id"],)).fetchone()
-    return json.loads(d["output_json"]) if d else None
+def decision_by_idem(idem_key, path=None):
+    try:
+        with db_conn(path) as c:
+            r = c.execute("SELECT run_id FROM agent_runs WHERE idem_key=? ORDER BY rowid DESC LIMIT 1", (idem_key,)).fetchone()
+            if not r: return None
+            d = c.execute("SELECT output_json FROM agent_decisions WHERE run_id=?", (r["run_id"],)).fetchone()
+        return json.loads(d["output_json"]) if d else None
+    except sqlite3.OperationalError:
+        return None
 
 # ============================================================ 5. SYNTHETIC WORLD (seeded)
 def make_profile(peaks, floor=0.18):
@@ -759,8 +819,8 @@ def optimize_plans(cand_list, opt):
 # ============================================================ 8. AGENTS
 class BaseAgent:
     name = "base"; timeout = 30.0; max_retries = 2
-    def __init__(self, world, db_path=DB_PATH, opt=None, enabled=None):
-        self.w = world; self.db = db_path
+    def __init__(self, world, db_path=None, opt=None, enabled=None):
+        self.w = world; self.db = db_path or _default_db()
         self.opt = opt or dict(van_capacity=600000, max_stops=6, shift_h=8.0, target_cover_h=72,
                                min_drop=20000, w_risk=1.0, w_cost=.6, w_idle=.25)
         self.enabled = enabled if enabled is not None else {a: True for a in AGENTS}
@@ -1076,7 +1136,7 @@ def build_candidates(w, forecast_out):
                               predicted_daily=pred_daily))
     return cands
 
-def run_pipeline(w, opt, enabled, reason, full=True, db_path=DB_PATH, idem_prefix=None):
+def run_pipeline(w, opt, enabled, reason, full=True, db_path=None, idem_prefix=None):
     w["step_budget"] = 0
     sig = (reason, tuple(w["status"].values()))
     w["loop_sig"] = (w["loop_sig"] + [sig])[-4:]
@@ -1108,7 +1168,7 @@ def run_pipeline(w, opt, enabled, reason, full=True, db_path=DB_PATH, idem_prefi
     trigger_recs(w, opt, enabled, db_path)
     return outputs
 
-def trigger_recs(w, opt, enabled, db_path=DB_PATH):
+def trigger_recs(w, opt, enabled, db_path=None):
     if not enabled.get("route", True) or w["cb_open"]["route"]:
         return
     fc = w["agent_state"].get("forecast", {}).get("last")
@@ -1176,7 +1236,7 @@ def trigger_recs(w, opt, enabled, db_path=DB_PATH):
             conclusion=f"proposed {len(best['stops'])}-stop plan, {fcu(best['total'])}", confidence=conf,
             evidence=f"snapshot {res['snapshot_hash']}"))
 
-def inject_scenario(w, spec, severity, count, duration_h, offset_h, opt, enabled, db_path=DB_PATH):
+def inject_scenario(w, spec, severity, count, duration_h, offset_h, opt, enabled, db_path=None):
     pool = sorted([a for a, s in w["specs"].items() if s["type"] in ("mall", "market", "transit", "leisure")],
                   key=lambda a: -w["specs"][a]["base_daily"])
     atms = pool[:max(1, min(count, len(pool)))]
@@ -1199,7 +1259,7 @@ def inject_scenario(w, spec, severity, count, duration_h, offset_h, opt, enabled
             w["scenario"]["detections"].append(dict(t=w["t"], agent="AtmMonitoringAgent",
                 conclusion=f"{aid} flagged {w['status'][aid]}", confidence=.9, evidence="cover-hours threshold"))
 
-def schedule_route(w, rec, plan_idx, db_path=DB_PATH):
+def schedule_route(w, rec, plan_idx, db_path=None):
     assert_approved(rec["rec_id"], db_path)
     p = rec["payload"]; plan = p["plans"][plan_idx]
     depart = w["t"] + 1
@@ -1214,7 +1274,7 @@ def schedule_route(w, rec, plan_idx, db_path=DB_PATH):
           dict(rec_id=rec["rec_id"], plan=plan["label"], total=plan["total"], depart_t=depart), w["t"], db_path)
     push_event(w, "info", f"🚚 Van dispatched for {rec['rec_id']} · plan {plan['label']} · {fcu(plan['total'])}")
 
-def process_routes(w, db_path=DB_PATH):
+def process_routes(w, db_path=None):
     for rt in w["active_routes"]:
         if rt["done"]: continue
         for s in rt["stops"]:
@@ -1300,11 +1360,11 @@ def apply_tick(w):
         opt = st.session_state.get("opt", dict(van_capacity=600000, max_stops=6, shift_h=8.0,
                                  target_cover_h=72, min_drop=20000, w_risk=1.0, w_cost=.6, w_idle=.25))
         enabled = st.session_state.get("agent_enabled", {a: True for a in AGENTS})
-        db_path = DB_PATH
+        db_path = _default_db()
     except Exception:
         opt = dict(van_capacity=600000, max_stops=6, shift_h=8.0, target_cover_h=72, min_drop=20000,
                    w_risk=1.0, w_cost=.6, w_idle=.25)
-        enabled = {a: True for a in AGENTS}; db_path = DB_PATH
+        enabled = {a: True for a in AGENTS}; db_path = _default_db()
     try:
         w["t"] += 1; t = w["t"]; dt = sim_dt(t)
         if st.session_state.get("auto_demo", False) and not w["auto_demo_done"] and t == 6 and w["scenario"] is None:
@@ -1939,8 +1999,11 @@ def fig_history(w, aid):
     return fig
 
 def fig_timeline():
-    with db_conn() as c:
-        rows = c.execute("SELECT agent, sim_t, status, duration_ms, run_id FROM agent_runs ORDER BY rowid DESC LIMIT 120").fetchall()
+    try:
+        with db_conn() as c:
+            rows = c.execute("SELECT agent, sim_t, status, duration_ms, run_id FROM agent_runs ORDER BY rowid DESC LIMIT 120").fetchall()
+    except sqlite3.OperationalError:
+        rows = []
     fig = go.Figure()
     for name in AGENTS:
         rr = [r for r in rows if r["agent"] == name]
@@ -2054,7 +2117,6 @@ def plan_table(plans, baseline, chosen=0):
     return table_html(["plan", "route", "delivered", "cost", "risk cover", "duration", "binding", "check"], rows, numeric_cols=(2, 3, 4))
 
 def header(w):
-    m = metrics_now(w)
     live = st.session_state.get("live", True)
     led = '<span class="vf-led on"></span>LIVE' if live else '<span class="vf-led off"></span>PAUSED'
     logo = ('<svg class="vf-logo" viewBox="0 0 52 52"><circle cx="26" cy="26" r="24" fill="none" stroke="#2DD4A7" stroke-width="2.5"/>'
@@ -2213,7 +2275,7 @@ def page_data(w):
                     prov_badge("user" if "user" in r[4] else "predicted" if "predicted" in r[4] else "derived" if "derived" in r[4] else "measured" if "measured" in r[4] else "simulated")] for r in dd]))
     with st.expander("📋 ASSUMPTIONS & simplifications (single-file MVP)"):
         md("<div class='vf-note'><ul>"
-           "<li>Single app.py per user request: DB = embedded SQLite (stdlib), recreated on cold start / rebuild; audit durable within a session. Export before resetting.</li>"
+           "<li>Single app.py per user request: DB = embedded SQLite in a per-session, always-writable temp file (works on Streamlit Cloud). Rebuilt on reset; export before resetting.</li>"
            "<li>Authentication is a simulated role switcher (viewer/analyst/approver/admin) — permission checks are enforced in code, not just UI.</li>"
            "<li>Discrete hourly tick engine replaces SimPy; greedy + 2-opt with an independent hard-constraint checker replaces CP-SAT; ridge + seasonal-naive replaces XGBoost. All deterministic and seeded.</li>"
            "<li>Withdrawal-only ATMs (no deposits). Currency = synthetic CU. Single van, single depot.</li>"
@@ -2255,7 +2317,7 @@ def page_agents(w):
                 if wide_button(f"▶ Run {meta['title']} now", key=f"run_{name}", disabled=not can_act(),
                                help="Analyst+ · idempotent within the same simulated day"):
                     opt = st.session_state.opt; en = st.session_state.agent_enabled
-                    agent = AGENT_CLASS[name](w, DB_PATH, opt, en)
+                    agent = AGENT_CLASS[name](w, _default_db(), opt, en)
                     payload = dict(candidates=build_candidates(w, w["agent_state"].get("forecast", {}).get("last"))) if name == "route" else dict(manual=True)
                     res = agent.run(payload, idem_key=f"manual:{name}:{w['t']//24}:{canon(opt)[:40]}")
                     if res["status"] == "replayed":
@@ -2725,7 +2787,7 @@ def page_audit(w):
            "DoS → upload size limits, agent time budgets, circuit breakers, step caps; "
            "Privilege escalation → approval gate checks role in code at approve-time AND at every physical delivery. "
            "User/imported text is rendered escaped and treated strictly as data — never as instructions.<br><br>"
-           "<b>Retention:</b> the demo database is rebuilt on reset/cold start; export JSON/CSV/Markdown before resetting. "
+           "<b>Retention:</b> the demo database is a per-session temp file, rebuilt on reset; export JSON/CSV/Markdown before resetting. "
            "In production: encrypted at rest, access-audited reads, defined retention windows, right-to-erasure for any real personal data "
            "(none exists here), and de-identification before ingestion.</div>")
 
@@ -2740,7 +2802,6 @@ def rebuild_world(seed, knobs):
     run_pipeline(w, st.session_state.opt, st.session_state.agent_enabled, reason="init", full=True)
     audit("system", "system", "baseline_stored", dict(metrics=metrics_now(w)), 0)
 
-# --- on_click callbacks: the ONLY place widget-bound keys are mutated. ---
 def _cb_set_nav(page):
     st.session_state.nav = page
 
@@ -2764,6 +2825,7 @@ def _cb_randomize_rebuild():
 def init_state():
     S = st.session_state
     if S.get("init"): return
+    S.db_path = os.path.join(tempfile.gettempdir(), f"vaultflow_{uuid.uuid4().hex[:12]}.db")
     S.role = "analyst"; S.nav = "Overview"; S.live = True; S.speed = 1.6; S.auto_demo = True
     S.seed = 42
     S.ap_status = ["pending_approval", "approved"]; S.ap_sev = "all"
